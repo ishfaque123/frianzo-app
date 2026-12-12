@@ -2463,6 +2463,13 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         webView.onResume()
         webView.resumeTimers()
+        // Force a repaint after returning from background. Without this the
+        // WebView can show only its background colour with the page intact
+        // underneath until the user taps (blank-screen bug).
+        webView.post {
+            webView.requestLayout()
+            webView.invalidate()
+        }
     }
 
     override fun onPause() {
