@@ -81,6 +81,9 @@ import java.util.concurrent.ConcurrentHashMap
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    // Timestamp of the first root back press (double-press-to-exit window).
+    private var lastRootBackMs: Long = 0L
+
     private lateinit var backCallback: OnBackPressedCallback
     private lateinit var swipeRefresh: SwipeRefreshLayout
     // STALE-FEED FIX (2026-11-28): pull-to-refresh on the home feed used
@@ -558,17 +561,44 @@ class MainActivity : AppCompatActivity() {
 
         // BACK (Android 16 / targetSdk 36): predictive back is on by default and
         // KEYCODE_BACK is no longer delivered to onKeyDown, so back must go
-        // through the dispatcher. The callback is enabled ONLY while the WebView
-        // has history (updated in doUpdateVisitedHistory/onPageFinished): at root
-        // it stays disabled so the system handles back itself (background +
-        // predictive back-to-home animation). A callback that disables itself on
-        // root back would stay disabled after the task returns from background
-        // (Android 12+ no longer finishes root activities), breaking back until
-        // the activity is destroyed.
-        backCallback = object : OnBackPressedCallback(false) {
+        // through the dispatcher. Facebook/Instagram behaviour (owner report
+        // 2026-12-12: one back press exited the whole app):
+        //   1. WebView has history  -> go to the previous screen.
+        //   2. No history, not home -> go to the home feed.
+        //   3. Home, first press    -> toast "Press back again to exit".
+        //   4. Home, second press within 2s -> background the task.
+        // The callback stays ALWAYS enabled and never disables itself: on
+        // Android 12+ root back backgrounds instead of finishing, so a
+        // self-disabling callback would stay disabled after resume and break
+        // back until the activity is destroyed (the Oct 26 regression risk).
+        // moveTaskToBack(true) gives the same result as system root back
+        // without finishing the activity, so resume keeps history and state.
+        backCallback = object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (webView.canGoBack()) {
                     webView.goBack()
+                    return
+                }
+                val path = try {
+                    Uri.parse(webView.url ?: "").path ?: "/"
+                } catch (e: Exception) {
+                    "/"
+                }
+                if (path != "/" && path.isNotEmpty()) {
+                    webView.loadUrl(SITE_URL)
+                    return
+                }
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (now - lastRootBackMs < 2000) {
+                    lastRootBackMs = 0L
+                    moveTaskToBack(true)
+                } else {
+                    lastRootBackMs = now
+                    Toast.makeText(
+                        this@MainActivity,
+                        "Press back again to exit",
+                        Toast.LENGTH_SHORT
+                    ).show()
                 }
             }
         }
@@ -789,7 +819,7 @@ class MainActivity : AppCompatActivity() {
             override fun doUpdateVisitedHistory(view: WebView, url: String?, isReload: Boolean) {
                 super.doUpdateVisitedHistory(view, url, isReload)
                 if (!url.isNullOrEmpty()) updateSwipeRefreshForUrl(Uri.parse(url))
-                backCallback.isEnabled = view.canGoBack()
+                // Back callback is always enabled (see setup); nothing to sync.
             }
 
             override fun onPageStarted(view: WebView, url: String?, favicon: android.graphics.Bitmap?) {
@@ -885,7 +915,7 @@ class MainActivity : AppCompatActivity() {
                 window.setBackgroundDrawableResource(
                     if (isDarkTheme()) R.color.frianzo_dark_bg else android.R.color.white
                 )
-                backCallback.isEnabled = view.canGoBack()
+                // Back callback is always enabled (see setup); nothing to sync.
             }
 
             // Renderer-crash loop guard: a few restores are fine, endless
