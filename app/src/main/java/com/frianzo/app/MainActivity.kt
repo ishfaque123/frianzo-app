@@ -16,6 +16,7 @@ import android.content.Intent
 import android.content.MutableContextWrapper
 import android.content.res.Configuration
 import android.provider.MediaStore
+import android.provider.ContactsContract
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import android.webkit.WebResourceResponse
@@ -181,6 +182,48 @@ class MainActivity : AppCompatActivity() {
             request?.second?.invoke(request.first, granted, false)
         }
 
+    // Contacts sync (2026-12-15): People-you-may-know contacts never
+    // appeared in the app because the WebView has no Contact Picker API
+    // and the app had no READ_CONTACTS permission or bridge. The web
+    // calls FrianzoNative.requestContacts(); numbers return via the
+    // 'frianzo-contacts' window event and are hashed on-device by the
+    // web side — raw numbers never reach the server.
+    private val contactsPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (granted) sendContactNumbersToWeb() else dispatchContactsEvent(denied = true)
+        }
+
+    private fun dispatchContactsEvent(numbers: List<String> = emptyList(), denied: Boolean = false) {
+        val payload = org.json.JSONObject()
+            .put("numbers", org.json.JSONArray(numbers))
+            .put("denied", denied)
+        runOnUiThread {
+            webView.evaluateJavascript(
+                "window.dispatchEvent(new CustomEvent('frianzo-contacts', { detail: $payload }))", null)
+        }
+    }
+
+    private fun sendContactNumbersToWeb() {
+        lifecycleScope.launch(Dispatchers.IO) {
+            val numbers = LinkedHashSet<String>()
+            try {
+                contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                    null, null, null,
+                )?.use { cursor ->
+                    val idx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                    while (cursor.moveToNext() && numbers.size < 1000) {
+                        if (idx >= 0) cursor.getString(idx)?.let { numbers.add(it) }
+                    }
+                }
+            } catch (e: Exception) {
+                Log.w("FrianzoContacts", "Contacts read failed", e)
+            }
+            dispatchContactsEvent(numbers.toList())
+        }
+    }
+
     inner class NativeBridge {
         @JavascriptInterface
         fun getPushToken(): String = pushToken
@@ -250,12 +293,36 @@ class MainActivity : AppCompatActivity() {
             runOnUiThread { launchInAppReview() }
         }
 
+        // Contacts auto-sync (2026-12-15, no button): the web asks
+        // permission state first so a denied/attempted account is never
+        // re-prompted, then calls requestContacts() exactly once.
+        // Android shows its system READ_CONTACTS dialog only when the
+        // permission is not already granted. Bridge methods run on a
+        // background thread — hop to the UI thread before touching the
+        // view.
+        @JavascriptInterface
+        fun hasContactsPermission(): Boolean =
+            ContextCompat.checkSelfPermission(
+                this@MainActivity, Manifest.permission.READ_CONTACTS
+            ) == PackageManager.PERMISSION_GRANTED
+
+        @JavascriptInterface
+        fun requestContacts() {
+            runOnUiThread {
+                if (ContextCompat.checkSelfPermission(
+                        this@MainActivity, Manifest.permission.READ_CONTACTS)
+                    == PackageManager.PERMISSION_GRANTED) {
+                    sendContactNumbersToWeb()
+                } else {
+                    contactsPermissionLauncher.launch(Manifest.permission.READ_CONTACTS)
+                }
+            }
+        }
+
         // STALE-FEED FIX (2026-11-28): called by the web feed (via the
         // 'frianzo:refresh-done' forwarder installed in onPageFinished)
         // when a feed load finishes, so the pull-to-refresh spinner hides
-        // only once fresh data is actually in. Bridge methods run on a
-        // background thread — hop to the UI thread before touching the
-        // view.
+        // only once fresh data is actually in.
         @JavascriptInterface
         fun onFeedRefreshDone() {
             runOnUiThread { stopFeedRefreshSpinner() }
