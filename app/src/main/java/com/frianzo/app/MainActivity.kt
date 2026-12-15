@@ -193,9 +193,12 @@ class MainActivity : AppCompatActivity() {
             if (granted) sendContactNumbersToWeb() else dispatchContactsEvent(denied = true)
         }
 
-    private fun dispatchContactsEvent(numbers: List<String> = emptyList(), denied: Boolean = false) {
+    private fun dispatchContactsEvent(
+        contacts: org.json.JSONArray = org.json.JSONArray(),
+        denied: Boolean = false,
+    ) {
         val payload = org.json.JSONObject()
-            .put("numbers", org.json.JSONArray(numbers))
+            .put("contacts", contacts)
             .put("denied", denied)
         runOnUiThread {
             webView.evaluateJavascript(
@@ -203,24 +206,69 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Grouped contacts (2026-12-15): name + emails + numbers per
+    // contact, so the web side can hash name/email on-device and match
+    // WITHOUT a saved phone number. Raw values go only to Frianzo's
+    // own WebView; the server receives hashes only.
     private fun sendContactNumbersToWeb() {
         lifecycleScope.launch(Dispatchers.IO) {
-            val numbers = LinkedHashSet<String>()
+            val byId = LinkedHashMap<Long, org.json.JSONObject>()
             try {
                 contentResolver.query(
-                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
-                    arrayOf(ContactsContract.CommonDataKinds.Phone.NUMBER),
+                    ContactsContract.Contacts.CONTENT_URI,
+                    arrayOf(
+                        ContactsContract.Contacts._ID,
+                        ContactsContract.Contacts.DISPLAY_NAME,
+                    ),
                     null, null, null,
                 )?.use { cursor ->
-                    val idx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
-                    while (cursor.moveToNext() && numbers.size < 1000) {
-                        if (idx >= 0) cursor.getString(idx)?.let { numbers.add(it) }
+                    val idIdx = cursor.getColumnIndex(ContactsContract.Contacts._ID)
+                    val nameIdx = cursor.getColumnIndex(ContactsContract.Contacts.DISPLAY_NAME)
+                    while (cursor.moveToNext() && byId.size < 1000) {
+                        if (idIdx < 0) break
+                        val id = cursor.getLong(idIdx)
+                        byId[id] = org.json.JSONObject()
+                            .put("name", if (nameIdx >= 0) cursor.getString(nameIdx) ?: "" else "")
+                            .put("emails", org.json.JSONArray())
+                            .put("numbers", org.json.JSONArray())
+                    }
+                }
+                contentResolver.query(
+                    ContactsContract.CommonDataKinds.Email.CONTENT_URI,
+                    arrayOf(
+                        ContactsContract.CommonDataKinds.Email.CONTACT_ID,
+                        ContactsContract.CommonDataKinds.Email.ADDRESS,
+                    ),
+                    null, null, null,
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Email.CONTACT_ID)
+                    val addrIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Email.ADDRESS)
+                    while (cursor.moveToNext()) {
+                        if (idIdx < 0 || addrIdx < 0) break
+                        val emails = byId[cursor.getLong(idIdx)]?.optJSONArray("emails") ?: continue
+                        if (emails.length() < 3) cursor.getString(addrIdx)?.let { emails.put(it) }
+                    }
+                }
+                contentResolver.query(
+                    ContactsContract.CommonDataKinds.Phone.CONTENT_URI,
+                    arrayOf(
+                        ContactsContract.CommonDataKinds.Phone.CONTACT_ID,
+                        ContactsContract.CommonDataKinds.Phone.NUMBER,
+                    ),
+                    null, null, null,
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.CONTACT_ID)
+                    val numIdx = cursor.getColumnIndex(ContactsContract.CommonDataKinds.Phone.NUMBER)
+                    while (cursor.moveToNext()) {
+                        if (idIdx < 0 || numIdx < 0) break
+                        val numbers = byId[cursor.getLong(idIdx)]?.optJSONArray("numbers") ?: continue
+                        if (numbers.length() < 3) cursor.getString(numIdx)?.let { numbers.put(it) }
                     }
                 }
             } catch (e: Exception) {
                 Log.w("FrianzoContacts", "Contacts read failed", e)
             }
-            dispatchContactsEvent(numbers.toList())
+            dispatchContactsEvent(org.json.JSONArray(byId.values))
         }
     }
 
